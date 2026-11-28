@@ -1554,7 +1554,8 @@ def onedrive_callback():
             return redirect(f"{FRONTEND_URL}/integrations?error={error}")
 
         # Save connector
-        db = get_db()
+        from database.models import SessionLocal
+        db = SessionLocal()
         try:
             connector = db.query(Connector).filter(
                 Connector.tenant_id == tenant_id,
@@ -1626,7 +1627,8 @@ def _run_onedrive_first_import(connector_id: str, tenant_id: str, user_id: str, 
     print(f"[OneDrive Import] Starting one-time import for tenant {tenant_id}")
     start_time = time.time()
 
-    db = get_db()
+    from database.models import SessionLocal
+    db = SessionLocal()
     try:
         # Create connector instance
         config = ConnectorConfig(
@@ -1652,62 +1654,68 @@ def _run_onedrive_first_import(connector_id: str, tenant_id: str, user_id: str, 
 
         # Run sync (this is async, need event loop)
         import asyncio
+        import traceback
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
 
         try:
+            print(f"[OneDrive Import] Starting sync...", flush=True)
             documents = loop.run_until_complete(connector_instance.sync(since=None))
-            print(f"[OneDrive Import] Retrieved {len(documents)} documents")
+            print(f"[OneDrive Import] Retrieved {len(documents)} documents", flush=True)
 
             # Save documents to database
             embedding_service = EmbeddingService()
             extraction_service = ExtractionService()
 
-            for doc in documents:
-                # Check if document already exists
-                existing = db.query(Document).filter(
-                    Document.tenant_id == tenant_id,
-                    Document.external_id == doc.external_id
-                ).first()
+            saved_count = 0
+            for i, doc in enumerate(documents):
+                try:
+                    print(f"[OneDrive Import] Processing {i+1}/{len(documents)}: {doc.title}", flush=True)
 
-                if existing:
-                    print(f"[OneDrive Import] Skipping existing: {doc.title}")
+                    # Check if document already exists
+                    existing = db.query(Document).filter(
+                        Document.tenant_id == tenant_id,
+                        Document.external_id == doc.doc_id
+                    ).first()
+
+                    if existing:
+                        print(f"[OneDrive Import] Skipping existing: {doc.title}", flush=True)
+                        continue
+
+                    # Create new document
+                    new_doc = Document(
+                        tenant_id=tenant_id,
+                        connector_id=connector_id,
+                        external_id=doc.doc_id,
+                        title=doc.title,
+                        content=doc.content,
+                        source_type="onedrive",
+                        source_url=doc.url,
+                        doc_metadata=doc.metadata,
+                        status=DocumentStatus.PENDING,
+                        created_at=utc_now()
+                    )
+                    db.add(new_doc)
+                    db.flush()
+                    saved_count += 1
+                    print(f"[OneDrive Import] Saved: {doc.title}", flush=True)
+
+                    # Extract structured summary (skip for now to speed up import)
+                    # try:
+                    #     extraction_service.extract_and_save(new_doc, db)
+                    # except Exception as e:
+                    #     print(f"[OneDrive Import] Extraction failed for {doc.title}: {e}")
+
+                    # Skip embeddings for now to speed up import
+                    new_doc.status = DocumentStatus.CLASSIFIED
+                    db.commit()
+                    print(f"[OneDrive Import] Committed: {doc.title}", flush=True)
+
+                except Exception as save_err:
+                    print(f"[OneDrive Import] Error saving {doc.title}: {save_err}", flush=True)
+                    import traceback
+                    traceback.print_exc()
                     continue
-
-                # Create new document
-                new_doc = Document(
-                    tenant_id=tenant_id,
-                    connector_id=connector_id,
-                    external_id=doc.external_id,
-                    title=doc.title,
-                    content=doc.content,
-                    source=doc.source,
-                    source_type="onedrive",
-                    doc_type=doc.doc_type,
-                    file_type=doc.metadata.get("file_type", "unknown"),
-                    metadata=doc.metadata,
-                    status=DocumentStatus.PENDING,
-                    created_at=utc_now()
-                )
-                db.add(new_doc)
-                db.flush()
-
-                # Extract structured summary
-                try:
-                    extraction_service.extract_and_save(new_doc, db)
-                except Exception as e:
-                    print(f"[OneDrive Import] Extraction failed for {doc.title}: {e}")
-
-                # Generate embeddings
-                try:
-                    embedding_service.embed_document(new_doc, tenant_id, db)
-                    new_doc.status = DocumentStatus.COMPLETED
-                except Exception as e:
-                    print(f"[OneDrive Import] Embedding failed for {doc.title}: {e}")
-                    new_doc.status = DocumentStatus.FAILED
-
-                db.commit()
-                print(f"[OneDrive Import] Imported: {doc.title}")
 
             # Update connector status
             if connector:

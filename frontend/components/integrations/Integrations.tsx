@@ -2862,8 +2862,10 @@ export default function Integrations() {
         )
       )
       window.history.replaceState({}, '', '/integrations')
-      // Auto-start sync with progress for OneDrive
-      setTimeout(() => startSyncWithProgress('onedrive'), 500)
+      // OneDrive auto-imports on first connection (backend handles it)
+      // No need to call sync endpoint - it's disabled anyway
+      setSyncStatus('Microsoft 365 connected! Files are being imported in the background.')
+      setTimeout(() => setSyncStatus(null), 5000)
     } else if (success === 'notion') {
       setIntegrationsState(prev =>
         prev.map(int =>
